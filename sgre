@@ -1,0 +1,863 @@
+#!/usr/bin/env bash
+# sgre - install / management CLI for smartgre (multi-path IPv4+IPv6 smart tunnel)
+#
+#   sgre                interactive menu
+#   sgre help           all commands
+#
+# shellcheck disable=SC2155,SC2086,SC1090
+set -u
+
+SGRE_VERSION="1.0.0"
+ETC="${SGRE_ETC:-/etc/smartgre}"
+RUN="${SGRE_RUN:-/run/smartgre}"
+VAR="${SGRE_VAR:-/var/lib/smartgre}"
+BIN="${SGRE_BIN:-/usr/local/bin/smartgre}"
+UNIT_DIR="${SGRE_UNIT_DIR:-/etc/systemd/system}"
+CONF="$ETC/smartgre.conf"
+FWDB="$ETC/forwards.tsv"
+ENVF="$ETC/smartgre.env"
+STATUS="$RUN/status"
+DRY="${SGRE_DRY:-0}"
+NOSD="${SGRE_NO_SYSTEMD:-0}"   # testing only: run the daemon without systemd
+YES=0
+QUIET=0
+
+# ------------------------------------------------------------------ output helpers
+C_R=""; C_G=""; C_Y=""; C_C=""; C_D=""; C_B=""; C_0=""
+if [ -t 1 ]; then
+  C_R=$'\e[31m'; C_G=$'\e[32m'; C_Y=$'\e[33m'; C_C=$'\e[36m'; C_D=$'\e[2m'; C_B=$'\e[1m'; C_0=$'\e[0m'
+fi
+info() { [ "$QUIET" = 1 ] || printf '%s\n' "${C_C}•${C_0} $*"; }
+ok()   { [ "$QUIET" = 1 ] || printf '%s\n' "${C_G}✔${C_0} $*"; }
+warn() { printf '%s\n' "${C_Y}!${C_0} $*" >&2; }
+err()  { printf '%s\n' "${C_R}✘${C_0} $*" >&2; }
+die()  { err "$*"; exit 1; }
+need_root() { [ "$(id -u)" = 0 ] || [ "$DRY" = 1 ] || die "this needs root: run  sudo sgre ..."; }
+run()  { if [ "$DRY" = 1 ]; then printf '+ %s\n' "$*"; else "$@"; fi; }
+have() { command -v "$1" >/dev/null 2>&1; }
+pause() { [ "$YES" = 1 ] || read -r -p "${C_D}Enter to continue...${C_0}" _ || true; }
+
+ask() {                      # ask "Prompt" [default]  -> $REPLY
+  local p="$1" d="${2:-}" r
+  if [ "$YES" = 1 ] && [ -n "$d" ]; then REPLY="$d"; return 0; fi
+  if [ -n "$d" ]; then read -r -p "$p [$d]: " r || exit 0; REPLY="${r:-$d}"
+  else read -r -p "$p: " r || exit 0; REPLY="$r"; fi
+}
+confirm() {                  # confirm "Prompt" [y|n]
+  [ "$YES" = 1 ] && return 0
+  local d="${2:-y}" r hint="Y/n"; [ "$d" = n ] && hint="y/N"
+  read -r -p "$1 [$hint]: " r || exit 0
+  r="${r:-$d}"; [[ $r =~ ^[Yy] ]]
+}
+
+# ------------------------------------------------------------------ validation
+valid_v4() {
+  local ip=$1 o p; [[ $ip =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || return 1
+  IFS=. read -ra p <<<"$ip"; for o in "${p[@]}"; do [ "$((10#$o))" -le 255 ] || return 1; done
+}
+valid_v6()   { [[ $1 =~ ^[0-9a-fA-F:]+$ ]] && [[ $1 == *:* ]]; }
+valid_ip()   { valid_v4 "$1" || valid_v6 "$1"; }
+valid_port() { [[ $1 =~ ^[0-9]+$ ]] && [ "$1" -ge 1 ] && [ "$1" -le 65535 ]; }
+valid_name() { [[ $1 =~ ^[A-Za-z0-9_-]{1,24}$ ]]; }
+valid_cidr() { [[ $1 =~ ^[0-9.]+/[0-9]+$ ]] && valid_v4 "${1%/*}" && [ "${1#*/}" -ge 8 ] && [ "${1#*/}" -le 30 ]; }
+safe_val()   { [[ $1 =~ ^[A-Za-z0-9_.:,/@\ +=-]*$ ]]; }
+valid_paths() {
+  local p; [ "$1" = all ] && return 0
+  IFS=, read -ra arr <<<"$1"; [ "${#arr[@]}" -ge 1 ] || return 1
+  for p in "${arr[@]}"; do [[ $p =~ ^v[46](gre|udp|tcp)$ ]] || return 1; done
+}
+
+# ------------------------------------------------------------------ configuration
+CONF_KEYS="ROLE TUN_IF TUN_ADDR PEER_TUN LOCAL4 LOCAL6 PEER4 PEER6 PORT PATHS SPLIT MODE MTU EXTRA_ARGS PUBLIC_IP FW_ACCEPT"
+defaults() {
+  ROLE=gateway; TUN_IF=sgre0; TUN_ADDR=10.99.0.1/30; PEER_TUN=10.99.0.2
+  LOCAL4=""; LOCAL6=""; PEER4=""; PEER6=""; PORT=33675
+  PATHS="v4gre,v6gre,v6udp"; SPLIT=flow; MODE=auto; MTU=1320
+  EXTRA_ARGS="--hi 10 --window 100"; PUBLIC_IP=""; FW_ACCEPT=auto
+}
+load_conf() { defaults; [ -f "$CONF" ] && . "$CONF"; return 0; }
+have_conf() { [ -f "$CONF" ]; }
+save_conf() {
+  need_root; mkdir -p "$ETC"
+  local tmp k; tmp=$(mktemp "$ETC/.conf.XXXXXX")
+  { echo "# smartgre configuration - managed by sgre (use: sgre menu | sgre set KEY VALUE)"
+    for k in $CONF_KEYS; do printf '%s="%s"\n' "$k" "${!k}"; done; } >"$tmp"
+  chmod 600 "$tmp"; mv -f "$tmp" "$CONF"
+}
+set_key() {                  # set_key KEY VALUE (validates)
+  local k=$1 v=$2
+  case " $CONF_KEYS " in *" $k "*) ;; *) err "unknown setting: $k"; return 1;; esac
+  safe_val "$v" || { err "invalid characters in value for $k"; return 1; }
+  case $k in
+    ROLE)      [[ $v =~ ^(gateway|exit)$ ]] || { err "ROLE must be gateway or exit"; return 1; };;
+    SPLIT)     [[ $v =~ ^(flow|packet)$ ]] || { err "SPLIT must be flow or packet"; return 1; };;
+    MODE)      [[ $v =~ ^(auto|split|dup)$ ]] || { err "MODE must be auto, split or dup"; return 1; };;
+    FW_ACCEPT) [[ $v =~ ^(auto|yes|no)$ ]] || { err "FW_ACCEPT must be auto, yes or no"; return 1; };;
+    PORT)      valid_port "$v" || { err "invalid port"; return 1; };;
+    MTU)       [[ $v =~ ^[0-9]+$ ]] && [ "$v" -ge 1000 ] && [ "$v" -le 1500 ] || { err "MTU must be 1000..1500"; return 1; };;
+    TUN_ADDR)  valid_cidr "$v" || { err "TUN_ADDR must look like 10.99.0.1/30"; return 1; };;
+    PEER_TUN)  valid_v4 "$v" || { err "invalid tunnel peer IP"; return 1; };;
+    TUN_IF)    [[ $v =~ ^[A-Za-z0-9_]{1,15}$ ]] || { err "invalid interface name"; return 1; };;
+    LOCAL4|PEER4|PUBLIC_IP) [ -z "$v" ] || valid_v4 "$v" || { err "invalid IPv4 address"; return 1; };;
+    LOCAL6|PEER6) [ -z "$v" ] || valid_v6 "$v" || { err "invalid IPv6 address"; return 1; };;
+    PATHS)     valid_paths "$v" || { err "PATHS: use all or a list of v4gre,v4udp,v4tcp,v6gre,v6udp,v6tcp"; return 1; };;
+  esac
+  printf -v "$k" '%s' "$v"
+}
+build_args() {
+  local l6=${LOCAL6:-::1} p6=${PEER6:-::2}
+  printf '%s' "--addr $TUN_ADDR --name $TUN_IF --local4 $LOCAL4 --local6 $l6 --peer4 $PEER4 --peer6 $p6 --paths $PATHS --port $PORT --mtu $MTU --split $SPLIT --mode $MODE --status-file $STATUS $EXTRA_ARGS"
+}
+write_env() { need_root; mkdir -p "$ETC"; printf 'ARGS="%s"\n' "$(build_args)" >"$ENVF"; chmod 600 "$ENVF"; }
+check_conf() {               # returns 0 when the configuration is complete
+  local bad=0
+  [ -n "$LOCAL4" ] && [ -n "$PEER4" ] || { err "LOCAL4 and PEER4 are required"; bad=1; }
+  case ",$PATHS," in *,v6*|,all,) [ -n "$LOCAL6" ] && [ -n "$PEER6" ] || { err "IPv6 paths are enabled but LOCAL6/PEER6 are empty"; bad=1; };; esac
+  return $bad
+}
+
+# ------------------------------------------------------------------ service control
+svc_active() {
+  if [ "$NOSD" = 1 ]; then [ -f "$VAR/test.pid" ] && kill -0 "$(cat "$VAR/test.pid")" 2>/dev/null
+  else systemctl is-active --quiet smartgre; fi
+}
+svc_start() {
+  if [ "$NOSD" = 1 ]; then
+    . "$ENVF"; mkdir -p "$RUN" "$VAR"; nohup "$BIN" $ARGS >"$VAR/test.log" 2>&1 & echo $! >"$VAR/test.pid"
+  else run systemctl start smartgre; fi
+}
+svc_stop() {
+  if [ "$NOSD" = 1 ]; then [ -f "$VAR/test.pid" ] && kill "$(cat "$VAR/test.pid")" 2>/dev/null; rm -f "$VAR/test.pid"
+  else run systemctl stop smartgre; fi
+}
+svc_restart() { if [ "$NOSD" = 1 ]; then svc_stop; sleep 1; svc_start; else run systemctl restart smartgre; fi; }
+maybe_restart() {
+  svc_active || { info "service is not running (start it from the Service menu or: sgre start)"; return 0; }
+  if confirm "Restart smartgre now? Active connections drop for a few seconds" n; then svc_restart; ok "restarted"
+  else info "saved. Apply later with: sgre restart"; fi
+}
+
+# ------------------------------------------------------------------ status
+now() { date +%s; }
+st_get() { awk -F= -v k="$1" '$1==k {print substr($0, index($0,"=")+1); exit}' "$STATUS" 2>/dev/null; }
+hr_bytes() { awk -v b="${1:-0}" 'BEGIN{n=split("B KB MB GB TB",a," "); i=1; while(b>=1024&&i<n){b/=1024;i++} printf "%.2f %s", b, a[i]}'; }
+hr_dur() { local s=${1:-0}; [ "$s" -lt 0 ] && s=0; printf '%dd %02dh %02dm' $((s/86400)) $((s%86400/3600)) $((s%3600/60)); }
+iface_stats() {              # rx_bytes tx_bytes rx_pkts tx_pkts rx_drop tx_drop
+  awk -v n="$TUN_IF" '{ sub(/^ +/,""); if (index($0, n":")==1) { sub(n":"," "); print $1, $9, $2, $10, $4, $12 } }' /proc/net/dev
+}
+mbit() { awk -v a="$1" -v b="$2" -v s="${3:-1}" 'BEGIN{printf "%.1f", (b-a)*8/s/1000000}'; }
+
+show_paths() {
+  awk -v G="$C_G" -v R="$C_R" -v O="$C_0" -v D="$C_D" '
+    /^path=/ {
+      delete v; name=$1; sub(/^path=/,"",name)
+      for (i=2;i<=NF;i++) { split($i,kv,"="); v[kv[1]]=kv[2] }
+      if (!hdr) { printf "  %s%-8s %-6s %7s %9s %14s %14s %s%s\n", D,"PATH","STATE","LOSS","RTT","DATA SENT","DATA RECV","ERR",O; hdr=1 }
+      st = (v["up"]==1) ? G "UP    " O : R "DOWN  " O
+      printf "  %-8s %s %6s%% %7s ms %14s %14s %s\n", name, st, v["loss"], v["rtt"], v["tx"], v["rx"], (v["txerr"]>0 ? v["txerr"] : "")
+    }' "$STATUS"
+}
+
+show_status() {
+  load_conf
+  local col="$C_R" word="stopped"
+  svc_active && { col="$C_G"; word="running"; }
+  printf '%s\n' "${C_B}smartgre${C_0} v$SGRE_VERSION  ·  role ${C_B}$ROLE${C_0}  ·  $TUN_IF $TUN_ADDR ⇄ $PEER_TUN"
+  printf 'service: %s%s%s' "$col" "$word" "$C_0"
+  if [ -f "$STATUS" ]; then
+    local ts started age; ts=$(st_get ts); started=$(st_get started); age=$(( $(now) - ${ts:-0} ))
+    if [ "$age" -gt 5 ]; then printf '   %s(live data is %ss old)%s\n' "$C_Y" "$age" "$C_0"
+    else printf '  ·  up %s  ·  mode %s  ·  split %s  ·  daemon v%s\n' "$(hr_dur $(( ${ts:-0} - ${started:-0} )))" "$(st_get mode)" "$(st_get split)" "$(st_get version)"; fi
+    show_paths
+    printf '  delivered %s pkts · duplicates dropped %s · lost after reorder %s\n' "$(st_get delivered)" "$(st_get dup_dropped)" "$(st_get lost)"
+  else
+    echo; warn "no live data yet (daemon stopped, or started before live stats existed: restart it once)"
+  fi
+  local a b rx1 tx1 rx2 tx2 rp tp d1 d2
+  read -r rx1 tx1 rp tp d1 d2 < <(iface_stats)
+  if [ -n "${rx1:-}" ]; then
+    sleep 1; read -r rx2 tx2 _ < <(iface_stats)
+    printf 'traffic: now ↓ %s Mbit/s ↑ %s Mbit/s  ·  total since start ↓ %s ↑ %s  ·  drops rx %s tx %s\n' \
+      "$(mbit "$rx1" "${rx2:-$rx1}")" "$(mbit "$tx1" "${tx2:-$tx1}")" "$(hr_bytes "$rx1")" "$(hr_bytes "$tx1")" "$d1" "$d2"
+  fi
+  if [ "$ROLE" = gateway ] && [ -f "$FWDB" ]; then
+    a=$(grep -vc -E '^(#|$)' "$FWDB" 2>/dev/null); b=$(awk -F'\t' '!/^#/ && NF>=6 && $6==1' "$FWDB" | wc -l)
+    printf 'forwards: %s defined, %s enabled\n' "${a:-0}" "${b:-0}"
+  fi
+}
+watch_status() { trap 'tput cnorm 2>/dev/null; exit 0' INT; tput civis 2>/dev/null; while :; do clear; show_status; echo "${C_D}Ctrl+C to exit${C_0}"; sleep 1; done; }
+
+# ------------------------------------------------------------------ port forwards (iptables)
+ipt() { if [ "$DRY" = 1 ]; then printf '+ iptables %s\n' "$*"; else iptables "$@"; fi; }
+proto_list() { case "$1" in both) echo "tcp udp";; tcp|udp) echo "$1";; esac; }
+fw_rows() { [ -f "$FWDB" ] && grep -v -E '^(#|[[:space:]]*$)' "$FWDB"; return 0; }
+
+fw_generate() {              # builds FW_PRE / FW_POST / FW_COUNT from the database
+  load_conf
+  FW_PRE=""; FW_POST=""; FW_COUNT=0
+  local dst dsts="" d name proto ext dip dport en pr local_tun=${TUN_ADDR%/*}
+  if [ -n "$PUBLIC_IP" ]; then dst="-d $PUBLIC_IP"; else dst="-m addrtype --dst-type LOCAL"; fi
+  while IFS=$'\t' read -r name proto ext dip dport en; do
+    [ -n "$name" ] || continue
+    [ "${en:-1}" = 1 ] || continue
+    for pr in $(proto_list "$proto"); do
+      FW_PRE+="-A SGRE_PRE $dst -p $pr -m $pr --dport $ext -j DNAT --to-destination $dip:$dport"$'\n'
+      FW_COUNT=$((FW_COUNT+1))
+    done
+    case " $dsts " in *" $dip "*) ;; *) dsts+="$dip ";; esac
+  done < <(fw_rows)
+  for d in $dsts; do FW_POST+="-A SGRE_POST -o $TUN_IF -d $d -j SNAT --to-source $local_tun"$'\n'; done
+}
+fw_restore_text() {
+  local policy want_filter=0
+  policy=$(iptables -S FORWARD 2>/dev/null | awk '$1=="-P"{print $2==""?$3:$3}')
+  if [ "$FW_ACCEPT" = yes ] || { [ "$FW_ACCEPT" = auto ] && [ "$policy" = DROP ]; }; then want_filter=1; fi
+  FW_FILTER_ON=$want_filter
+  printf '*nat\n:SGRE_PRE - [0:0]\n:SGRE_POST - [0:0]\n%s%sCOMMIT\n' "$FW_PRE" "$FW_POST"
+  printf '*mangle\n:SGRE_MSS - [0:0]\n'
+  printf -- '-A SGRE_MSS -o %s -p tcp -m tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu\n' "$TUN_IF"
+  printf -- '-A SGRE_MSS -i %s -p tcp -m tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu\n' "$TUN_IF"
+  printf 'COMMIT\n'
+  if [ "$want_filter" = 1 ]; then
+    printf '*filter\n:SGRE_FWD - [0:0]\n-A SGRE_FWD -i %s -j ACCEPT\n-A SGRE_FWD -o %s -j ACCEPT\nCOMMIT\n' "$TUN_IF" "$TUN_IF"
+  fi
+}
+ensure_chain() {             # table chain hook-chain
+  ipt -t "$1" -N "$2" 2>/dev/null
+  if [ "$DRY" = 1 ]; then printf '+ (ensure %s is hooked once into %s/%s)\n' "$2" "$1" "$3"; return 0; fi
+  iptables -t "$1" -C "$3" -j "$2" 2>/dev/null || iptables -t "$1" -I "$3" 1 -j "$2"
+}
+fw_apply() {
+  need_root; load_conf
+  if [ "$ROLE" != gateway ]; then info "role is '$ROLE': this server does not forward ports"; return 0; fi
+  have iptables || die "iptables is not installed"
+  fw_generate
+  ensure_chain nat SGRE_PRE PREROUTING
+  ensure_chain nat SGRE_POST POSTROUTING
+  ensure_chain mangle SGRE_MSS FORWARD
+  local text; text=$(fw_restore_text)
+  if [ "$FW_FILTER_ON" = 1 ]; then ensure_chain filter SGRE_FWD FORWARD
+  else
+    if [ "$DRY" != 1 ] && iptables -C FORWARD -j SGRE_FWD 2>/dev/null; then
+      while iptables -C FORWARD -j SGRE_FWD 2>/dev/null; do iptables -D FORWARD -j SGRE_FWD; done
+      iptables -F SGRE_FWD 2>/dev/null; iptables -X SGRE_FWD 2>/dev/null
+    fi
+  fi
+  if [ "$DRY" = 1 ]; then printf '%s\n' "$text"
+  else printf '%s\n' "$text" | iptables-restore --noflush || die "iptables-restore failed (rules unchanged)"; fi
+  ok "forwarding rules applied: $FW_COUNT rule(s) from $(fw_rows | wc -l) forward(s)"
+}
+fw_clear() {
+  need_root; have iptables || return 0
+  local t c h
+  for spec in "nat SGRE_PRE PREROUTING" "nat SGRE_POST POSTROUTING" "mangle SGRE_MSS FORWARD" "filter SGRE_FWD FORWARD"; do
+    read -r t c h <<<"$spec"
+    while iptables -t "$t" -C "$h" -j "$c" 2>/dev/null; do iptables -t "$t" -D "$h" -j "$c"; done
+    iptables -t "$t" -F "$c" 2>/dev/null; iptables -t "$t" -X "$c" 2>/dev/null
+  done
+  ok "smartgre firewall chains removed"
+}
+fw_counters() {              # prints "proto:port pkts" for each DNAT rule
+  iptables -t nat -nvxL SGRE_PRE 2>/dev/null | awk '$3=="DNAT" { p=$4; d=""; for(i=1;i<=NF;i++) if ($i ~ /^dpt:/) d=substr($i,5); if (d!="") print p ":" d, $1 }'
+}
+fw_list() {
+  load_conf
+  local n=0 name proto ext dip dport en pr c tot state
+  local counters; counters=$(fw_counters)
+  printf '%s%-3s %-14s %-5s %-7s   %-22s %-9s %s%s\n' "$C_D" "#" "NAME" "PROTO" "PORT" "DESTINATION" "STATE" "HITS" "$C_0"
+  while IFS=$'\t' read -r name proto ext dip dport en; do
+    [ -n "$name" ] || continue; n=$((n+1)); tot=0
+    for pr in $(proto_list "$proto"); do c=$(awk -v k="$pr:$ext" '$1==k {print $2}' <<<"$counters"); tot=$((tot+${c:-0})); done
+    if [ "${en:-1}" = 1 ]; then state="${C_G}enabled${C_0}"; else state="${C_Y}disabled${C_0}"; fi
+    printf '%-3s %-14s %-5s %-7s → %-22s %-18s %s\n' "$n" "$name" "$proto" "$ext" "$dip:$dport" "$state" "$tot"
+  done < <(fw_rows)
+  [ "$n" -gt 0 ] || echo "  (no forwards defined yet)"
+  echo "${C_D}HITS = new connections/flows since the rules were last applied${C_0}"
+}
+fw_find() {                  # name or number -> prints the name
+  local key=$1 i=0 name rest
+  while IFS=$'\t' read -r name rest; do i=$((i+1)); if [ "$name" = "$key" ] || [ "$i" = "$key" ]; then echo "$name"; return 0; fi; done < <(fw_rows)
+  return 1
+}
+fw_save_rows() {             # stdin -> database
+  need_root; mkdir -p "$ETC"
+  { echo "# name<TAB>proto<TAB>external_port<TAB>dest_ip<TAB>dest_port<TAB>enabled (managed by sgre fw)"; cat; } >"$FWDB.tmp" && mv -f "$FWDB.tmp" "$FWDB"
+}
+fw_add() {                   # fw_add name proto ext dest_ip dest_port
+  load_conf
+  local name=${1:-} proto=${2:-} ext=${3:-} dip=${4:-} dport=${5:-}
+  [ "$ROLE" = gateway ] || die "port forwards exist only on the gateway server"
+  valid_name "$name"        || die "name: letters, digits, - and _ (max 24)"
+  [[ $proto =~ ^(tcp|udp|both)$ ]] || die "proto must be tcp, udp or both"
+  valid_port "$ext"         || die "invalid external port"
+  valid_v4 "$dip"           || die "invalid destination IP"
+  valid_port "$dport"       || die "invalid destination port"
+  fw_rows | awk -F'\t' -v n="$name" '$1==n {f=1} END{exit !f}' && die "a forward named '$name' already exists"
+  local pr conflict=""
+  while IFS=$'\t' read -r n2 p2 e2 _; do
+    [ "$e2" = "$ext" ] || continue
+    for pr in $(proto_list "$proto"); do case " $(proto_list "$p2") " in *" $pr "*) conflict="$n2";; esac; done
+  done < <(fw_rows)
+  [ -z "$conflict" ] || die "port $ext/$proto is already used by '$conflict'"
+  { fw_rows; printf '%s\t%s\t%s\t%s\t%s\t1\n' "$name" "$proto" "$ext" "$dip" "$dport"; } | fw_save_rows
+  ok "forward '$name' added: $proto $ext → $dip:$dport"
+  fw_apply
+}
+fw_del() {
+  local name; name=$(fw_find "${1:-}") || die "no such forward: ${1:-}"
+  fw_rows | awk -F'\t' -v n="$name" '$1!=n' | fw_save_rows
+  ok "forward '$name' removed (existing connections finish normally)"; fw_apply
+}
+fw_toggle() {
+  local name; name=$(fw_find "${1:-}") || die "no such forward: ${1:-}"
+  fw_rows | awk -F'\t' -v OFS='\t' -v n="$name" '$1==n {$6=($6==1?0:1)} {print}' | fw_save_rows
+  ok "forward '$name' toggled"; fw_apply
+}
+fw_import() {
+  need_root; load_conf; have iptables || die "iptables not found"
+  local lines; lines=$(iptables -t nat -S PREROUTING 2>/dev/null | grep -- '-j DNAT' | grep -- "--to-destination $PEER_TUN:" || true)
+  declare -A found=(); local -a olds=()
+  local line proto ext dip dport key
+  while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    if [[ $line == *"-m statistic"* ]]; then warn "skipped (probabilistic rule, not supported): $line"; continue; fi
+    [[ $line =~ -p\ (tcp|udp) ]] || continue; proto=${BASH_REMATCH[1]}
+    [[ $line =~ --dport\ ([0-9]+) ]] || continue; ext=${BASH_REMATCH[1]}
+    [[ $line =~ --to-destination\ ([0-9.]+):([0-9]+) ]] || continue; dip=${BASH_REMATCH[1]}; dport=${BASH_REMATCH[2]}
+    key="$ext $dip $dport"; found[$key]="${found[$key]:-} $proto"; olds+=("$line")
+  done <<<"$lines"
+  if [ "${#found[@]}" -eq 0 ]; then info "no unmanaged DNAT rules towards $PEER_TUN found"; return 0; fi
+  echo "Found these unmanaged forwards towards the tunnel:"
+  local k protos p2 name
+  for k in "${!found[@]}"; do protos=${found[$k]}; read -r ext dip dport <<<"$k"
+    case "$protos" in *tcp*udp*|*udp*tcp*) p2=both;; *tcp*) p2=tcp;; *) p2=udp;; esac
+    printf '   %-5s %-6s → %s:%s\n' "$p2" "$ext" "$dip" "$dport"; done
+  confirm "Import them into sgre and remove the old manual rules?" y || return 0
+  mkdir -p "$VAR"; iptables-save >"$VAR/iptables-before-import-$(date +%Y%m%d-%H%M%S).rules" && ok "backup of the current rules saved in $VAR"
+  for k in "${!found[@]}"; do protos=${found[$k]}; read -r ext dip dport <<<"$k"
+    case "$protos" in *tcp*udp*|*udp*tcp*) p2=both;; *tcp*) p2=tcp;; *) p2=udp;; esac
+    name="import-$p2-$ext"
+    fw_rows | awk -F'\t' -v n="$name" '$1==n {f=1} END{exit !f}' && continue
+    { fw_rows; printf '%s\t%s\t%s\t%s\t%s\t1\n' "$name" "$p2" "$ext" "$dip" "$dport"; } | fw_save_rows
+  done
+  fw_apply
+  local parts
+  for line in "${olds[@]}"; do read -ra parts <<<"${line/#-A/-D}"; iptables -t nat "${parts[@]}" && info "removed old rule: ${line#-A PREROUTING }"; done
+  local post; post=$(iptables -t nat -S POSTROUTING 2>/dev/null | grep -- "-o $TUN_IF" | grep -- '-j SNAT' || true)
+  while IFS= read -r line; do [ -n "$line" ] || continue; read -ra parts <<<"${line/#-A/-D}"; iptables -t nat "${parts[@]}" && info "removed old SNAT rule"; done <<<"$post"
+  ok "import finished: all forwards are now managed by sgre"
+}
+fw_menu() {
+  load_conf
+  [ "$ROLE" = gateway ] || { warn "this server has role '$ROLE': port forwards are managed on the gateway"; pause; return; }
+  local c name proto ext dip dport
+  while :; do
+    clear; echo "${C_B}Port forwards${C_0}  (public ${PUBLIC_IP:-any local address} → through the tunnel)"; echo
+    fw_list; echo
+    echo "  a) add     d) delete     t) enable/disable     i) import existing iptables rules"
+    echo "  r) re-apply rules     s) show generated rules     b) back"
+    read -r -p "> " c || return
+    case $c in
+      a) ask "Name (e.g. france-main)"; name=$REPLY
+         ask "Protocol (tcp/udp/both)" both; proto=$REPLY
+         ask "Public port"; ext=$REPLY
+         ask "Destination IP" "$PEER_TUN"; dip=$REPLY
+         ask "Destination port" "$ext"; dport=$REPLY
+         ( fw_add "$name" "$proto" "$ext" "$dip" "$dport" ); pause;;
+      d) ask "Name or number to delete"; confirm "Delete '$REPLY'?" n && ( fw_del "$REPLY" ); pause;;
+      t) ask "Name or number"; ( fw_toggle "$REPLY" ); pause;;
+      i) ( fw_import ); pause;;
+      r) ( fw_apply ); pause;;
+      s) ( DRY=1 fw_apply ) | less -R; ;;
+      b|0|q) return;;
+    esac
+  done
+}
+
+# ------------------------------------------------------------------ setup / import / token
+detect_v4() { ip -4 route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src"){print $(i+1); exit}}'; }
+detect_v6() { ip -6 route get 2001:4860:4860::8888 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src"){print $(i+1); exit}}'; }
+other_tun_ip() {             # 10.99.0.1 -> 10.99.0.2 (and back)
+  local ip=$1 last=${1##*.} base=${1%.*}
+  if [ "$last" = 1 ]; then echo "$base.2"; else echo "$base.1"; fi
+}
+pick_paths() {
+  echo "Which paths should the tunnel use?"
+  echo "  1) recommended: v4gre, v6gre, v6udp"
+  echo "  2) all six: GRE, UDP and TCP on IPv4 and IPv6"
+  echo "  3) IPv4 only: v4gre, v4udp"
+  echo "  4) custom list"
+  ask "Choice" "${1:-1}"
+  case $REPLY in
+    1) PATHS="v4gre,v6gre,v6udp";;
+    2) PATHS="all";;
+    3) PATHS="v4gre,v4udp";;
+    4) ask "List (v4gre,v4udp,v4tcp,v6gre,v6udp,v6tcp)" "$PATHS"; set_key PATHS "$REPLY" || pick_paths 1;;
+    *) PATHS="v4gre,v6gre,v6udp";;
+  esac
+}
+do_setup() {
+  need_root; load_conf
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --yes|-y) YES=1;;
+      --*) local k=${1#--}; k=${k//-/_}; k=${k^^}; [ $# -ge 2 ] || die "missing value for $1"; set_key "$k" "$2" || exit 1; PRESET="${PRESET:-} $k"; shift;;
+      *) die "unknown option $1";;
+    esac; shift
+  done
+  echo "${C_B}smartgre setup${C_0}"; echo
+  ask "Role of THIS server: gateway (has the public ports) or exit (runs the services)" "$ROLE"; set_key ROLE "$REPLY" || exit 1
+  local base def_addr; def_addr=$([ "$ROLE" = gateway ] && echo 10.99.0.1/30 || echo 10.99.0.2/30)
+  ask "Tunnel address of this server" "$([ -n "${PRESET:-}" ] && [[ "$PRESET" == *TUN_ADDR* ]] && echo "$TUN_ADDR" || echo "$def_addr")"; set_key TUN_ADDR "$REPLY" || exit 1
+  ask "Tunnel address of the other server" "$(other_tun_ip "${TUN_ADDR%/*}")"; set_key PEER_TUN "$REPLY" || exit 1
+  [ -n "$LOCAL4" ] || LOCAL4=$(detect_v4); [ -n "$LOCAL6" ] || LOCAL6=$(detect_v6)
+  ask "This server public IPv4" "$LOCAL4"; set_key LOCAL4 "$REPLY" || exit 1
+  ask "This server public IPv6 (empty = IPv4 only)" "$LOCAL6"; set_key LOCAL6 "$REPLY" || exit 1
+  ask "Other server public IPv4" "$PEER4"; set_key PEER4 "$REPLY" || exit 1
+  if [ -n "$LOCAL6" ]; then ask "Other server public IPv6" "$PEER6"; set_key PEER6 "$REPLY" || exit 1; else PEER6=""; PATHS="v4gre,v4udp"; fi
+  [ "$YES" = 1 ] && [[ "${PRESET:-}" == *PATHS* ]] || { [ -n "$LOCAL6" ] && pick_paths 1; }
+  ask "Port for the UDP/TCP paths" "$PORT"; set_key PORT "$REPLY" || exit 1
+  ask "Tunnel MTU (run 'sgre test mtu' later to measure the best value)" "$MTU"; set_key MTU "$REPLY" || exit 1
+  ask "Path selection: flow (one connection = one path, best for TCP) or packet" "$SPLIT"; set_key SPLIT "$REPLY" || exit 1
+  ask "Mode: auto (duplicate packets when loss is high), split, or dup (always duplicate)" "$MODE"; set_key MODE "$REPLY" || exit 1
+  if [ "$ROLE" = gateway ]; then ask "Public IP that receives forwarded ports (empty = any local address)" "${PUBLIC_IP:-$LOCAL4}"; set_key PUBLIC_IP "$REPLY" || exit 1; fi
+  check_conf || die "incomplete configuration"
+  echo; echo "${C_B}Summary${C_0}"; for k in ROLE TUN_ADDR PEER_TUN LOCAL4 LOCAL6 PEER4 PEER6 PORT PATHS MTU SPLIT MODE PUBLIC_IP; do printf '  %-10s %s\n' "$k" "${!k}"; done
+  confirm "Save this configuration?" y || die "cancelled"
+  save_conf; write_env
+  mkdir -p /etc/sysctl.d
+  printf 'net.ipv4.ip_forward=1\nnet.ipv4.conf.all.rp_filter=2\nnet.ipv4.conf.default.rp_filter=2\n' >/etc/sysctl.d/99-smartgre.conf
+  sysctl -q -p /etc/sysctl.d/99-smartgre.conf >/dev/null 2>&1 || true
+  ok "configuration saved in $CONF"
+  if [ "$NOSD" != 1 ] && have systemctl; then
+    run systemctl daemon-reload
+    run systemctl enable smartgre smartgre-rate >/dev/null 2>&1
+    [ "$ROLE" = gateway ] && run systemctl enable smartgre-fw >/dev/null 2>&1
+    if confirm "Start the tunnel now?" y; then run systemctl restart smartgre smartgre-rate; [ "$ROLE" = gateway ] && run systemctl restart smartgre-fw; ok "started"; fi
+  fi
+  echo; info "To configure the other server with the same settings run there:  sgre import <token>"
+  echo "  token: $(make_token)"
+}
+make_token() {
+  load_conf
+  local pr; pr=$([ "$ROLE" = gateway ] && echo exit || echo gateway)
+  printf '%s\n' "PEER_ROLE=$pr" "PEER4=$LOCAL4" "PEER6=$LOCAL6" "PEER_TUN=${TUN_ADDR%/*}" "TUN_MASK=${TUN_ADDR#*/}" \
+    "PORT=$PORT" "PATHS=$PATHS" "MTU=$MTU" "SPLIT=$SPLIT" "MODE=$MODE" "EXTRA_ARGS=$EXTRA_ARGS" | base64 -w0 | sed 's/^/sgre1:/'
+}
+do_import() {
+  need_root; local tok=${1:-}
+  [[ $tok == sgre1:* ]] || die "usage: sgre import sgre1:<token>   (get it with: sgre token)"
+  local text; text=$(printf '%s' "${tok#sgre1:}" | base64 -d 2>/dev/null) || die "token is damaged"
+  declare -A T=(); local line k v
+  while IFS= read -r line; do
+    [[ $line =~ ^([A-Z0-9_]+)=(.*)$ ]] || continue; k=${BASH_REMATCH[1]}; v=${BASH_REMATCH[2]}
+    case " PEER_ROLE PEER4 PEER6 PEER_TUN TUN_MASK PORT PATHS MTU SPLIT MODE EXTRA_ARGS " in *" $k "*) ;; *) continue;; esac
+    safe_val "$v" || die "token contains unsafe characters"; T[$k]=$v
+  done <<<"$text"
+  load_conf
+  if have_conf; then
+    info "existing configuration found: updating only the shared settings (peer addresses, port, paths, MTU)"
+    for k in PORT PATHS MTU; do set_key "$k" "${T[$k]}" || exit 1; done
+    set_key PEER4 "${T[PEER4]}" || exit 1; set_key PEER6 "${T[PEER6]:-}" || exit 1; set_key PEER_TUN "${T[PEER_TUN]}" || exit 1
+  else
+    for k in PORT PATHS MTU SPLIT MODE EXTRA_ARGS; do set_key "$k" "${T[$k]}" || exit 1; done
+    set_key PEER4 "${T[PEER4]}" || exit 1; set_key PEER6 "${T[PEER6]:-}" || exit 1; set_key PEER_TUN "${T[PEER_TUN]}" || exit 1
+    local peer_role=${T[PEER_ROLE]}; set_key ROLE "$peer_role" || exit 1
+    set_key TUN_ADDR "$(other_tun_ip "${T[PEER_TUN]}")/${T[TUN_MASK]}" || exit 1
+    LOCAL4=$(detect_v4); LOCAL6=$(detect_v6)
+    ask "This server public IPv4" "$LOCAL4"; set_key LOCAL4 "$REPLY" || exit 1
+    if [ -n "$PEER6" ]; then ask "This server public IPv6" "$LOCAL6"; set_key LOCAL6 "$REPLY" || exit 1; fi
+    [ "$ROLE" = gateway ] && PUBLIC_IP=$LOCAL4
+  fi
+  check_conf || die "incomplete configuration"
+  save_conf; write_env; ok "configuration imported"
+  [ "$NOSD" = 1 ] || { have systemctl && run systemctl daemon-reload; }
+  if [ "$NOSD" != 1 ] && have systemctl && confirm "Enable and (re)start the tunnel now?" y; then
+    run systemctl enable smartgre smartgre-rate >/dev/null 2>&1; [ "$ROLE" = gateway ] && run systemctl enable smartgre-fw >/dev/null 2>&1
+    run systemctl restart smartgre smartgre-rate; [ "$ROLE" = gateway ] && run systemctl restart smartgre-fw; ok "started"
+  fi
+}
+migrate_old() {              # import settings from the pre-sgre systemd unit written by hand
+  need_root
+  local unit="$UNIT_DIR/smartgre.service" extra="" text tok i v
+  [ -f "$unit" ] && grep -q -- '--local4' "$unit" || die "no old-style unit found at $unit"
+  [ -f /etc/default/smartgre ] && extra=$(sed -n 's/^EXTRA="\(.*\)"$/\1/p' /etc/default/smartgre)
+  text=$(sed -e ':a;/\\$/{N;s/\\\n//;ba}' "$unit" | grep '^ExecStart=' | sed 's/^ExecStart=[^ ]* //')
+  text="$text $extra"; load_conf
+  local -a toks; read -ra toks <<<"$text"; local rest=""
+  for ((i=0; i<${#toks[@]}; i++)); do
+    tok=${toks[i]}; v=${toks[i+1]:-}
+    case $tok in
+      --addr) set_key TUN_ADDR "$v"; i=$((i+1));;
+      --name) set_key TUN_IF "$v"; i=$((i+1));;
+      --local4) set_key LOCAL4 "$v"; i=$((i+1));;
+      --local6) set_key LOCAL6 "$v"; i=$((i+1));;
+      --peer4) set_key PEER4 "$v"; i=$((i+1));;
+      --peer6) set_key PEER6 "$v"; i=$((i+1));;
+      --port) set_key PORT "$v"; i=$((i+1));;
+      --paths) set_key PATHS "$v"; i=$((i+1));;
+      --mtu) set_key MTU "$v"; i=$((i+1));;
+      --split) set_key SPLIT "$v"; i=$((i+1));;
+      --mode) set_key MODE "$v"; i=$((i+1));;
+      --status-file) i=$((i+1));;
+      --*) rest+=" $tok $v"; i=$((i+1));;
+    esac
+  done
+  EXTRA_ARGS=$(echo "$rest" | sed 's/^ *//')
+  PEER_TUN=$(other_tun_ip "${TUN_ADDR%/*}")
+  PUBLIC_IP=$LOCAL4
+  if iptables -t nat -S PREROUTING 2>/dev/null | grep -q -- "--to-destination $PEER_TUN:" || iptables -t nat -S SGRE_PRE 2>/dev/null | grep -q DNAT; then ROLE=gateway; else ROLE=$([ "${TUN_ADDR%/*}" = "${TUN_ADDR%.*}.1" ] && echo gateway || echo exit); fi
+  [ -z "${QUIET_MIGRATE:-}" ] && info "imported from the old unit: role=$ROLE tunnel=$TUN_ADDR paths=$PATHS mtu=$MTU split=$SPLIT mode=$MODE extra='$EXTRA_ARGS'"
+  save_conf; write_env; ok "old settings saved in $CONF"
+}
+
+# ------------------------------------------------------------------ settings menu
+cfg_edit() {                 # cfg_edit KEY "label"
+  load_conf; ask "$2" "${!1}"; set_key "$1" "$REPLY" || return 1
+  check_conf || return 1; save_conf; write_env; ok "saved"; shared_hint "$1"; maybe_restart
+}
+shared_hint() { case $1 in PORT|PATHS|MTU|PEER4|PEER6|LOCAL4|LOCAL6) warn "this value must match on the OTHER server too. Easiest: run 'sgre token' here and 'sgre import <token>' there.";; esac; }
+paths_menu() {
+  load_conf; local all="v4gre v4udp v4tcp v6gre v6udp v6tcp" p c cur
+  [ "$PATHS" = all ] && PATHS="v4gre,v4udp,v4tcp,v6gre,v6udp,v6tcp"
+  while :; do
+    clear; echo "${C_B}Paths${C_0}  (toggle with the number, s = save, b = back without saving)"; echo
+    local i=0; for p in $all; do i=$((i+1)); case ",$PATHS," in *",$p,"*) cur="[x]";; *) cur="[ ]";; esac; printf '  %d) %s %s\n' "$i" "$cur" "$p"; done
+    read -r -p "> " c || return
+    case $c in
+      [1-6]) p=$(echo $all | cut -d' ' -f"$c")
+             case ",$PATHS," in *",$p,"*) PATHS=$(echo ",$PATHS," | sed "s/,$p,/,/; s/^,//; s/,$//");; *) PATHS="${PATHS:+$PATHS,}$p";; esac;;
+      s) [ -n "$PATHS" ] || { warn "select at least one path"; pause; continue; }
+         set_key PATHS "$PATHS" && check_conf && save_conf && write_env && ok "saved" && shared_hint PATHS && maybe_restart; pause; return;;
+      b|0) return;;
+    esac
+  done
+}
+settings_menu() {
+  local c
+  while :; do
+    load_conf; clear; echo "${C_B}Tunnel settings${C_0}"; echo
+    printf '  1) Paths             %s\n  2) Path selection    %s   (flow = one connection stays on one path; packet = alternate packets)\n' "$PATHS" "$SPLIT"
+    printf '  3) Mode              %s   (auto / split / dup)\n  4) MTU               %s\n  5) UDP/TCP port      %s\n' "$MODE" "$MTU" "$PORT"
+    printf '  6) Extra daemon args %s\n  7) Addresses         v4 %s ⇄ %s   v6 %s ⇄ %s\n  8) Run the setup wizard again\n  9) Show the daemon command line\n  b) Back\n' "${EXTRA_ARGS:-—}" "$LOCAL4" "$PEER4" "${LOCAL6:-—}" "${PEER6:-—}"
+    read -r -p "> " c || return
+    case $c in
+      1) paths_menu;;
+      2) cfg_edit SPLIT "flow or packet"; pause;;
+      3) cfg_edit MODE "auto, split or dup"; pause;;
+      4) cfg_edit MTU "MTU (1000-1500)"; pause;;
+      5) cfg_edit PORT "Port for UDP/TCP paths"; pause;;
+      6) cfg_edit EXTRA_ARGS "Extra args (e.g. --hi 10 --window 100 --reorder-ms 40)"; pause;;
+      7) cfg_edit LOCAL4 "This server IPv4" && cfg_edit PEER4 "Other server IPv4" && cfg_edit LOCAL6 "This server IPv6 (empty = none)" && cfg_edit PEER6 "Other server IPv6"; pause;;
+      8) do_setup; pause;;
+      9) echo "$BIN $(build_args)"; pause;;
+      b|0|q) return;;
+    esac
+  done
+}
+
+# ------------------------------------------------------------------ tests
+path_overhead() { case $1 in v4gre) echo 40;; v4udp) echo 44;; v4tcp) echo 72;; v6gre) echo 60;; v6udp) echo 64;; v6tcp) echo 92;; esac; }
+pmtu() {                     # pmtu 4|6 target -> path MTU (0 = no ICMP replies)
+  local fam=$1 tgt=$2 lo=1000 hi best mid hdr
+  if [ "$fam" = 4 ]; then hi=1472; hdr=28; else hi=1452; hdr=48; fi
+  ping -"$fam" -M do -c1 -W1 -s "$lo" "$tgt" >/dev/null 2>&1 || { echo 0; return; }
+  best=$lo
+  while [ "$lo" -le "$hi" ]; do
+    mid=$(( (lo+hi)/2 ))
+    if ping -"$fam" -M do -c1 -W1 -s "$mid" "$tgt" >/dev/null 2>&1; then best=$mid; lo=$((mid+1)); else hi=$((mid-1)); fi
+  done
+  echo $((best+hdr))
+}
+test_mtu() {
+  load_conf; have ping || die "ping not found"
+  echo "${C_B}Measuring the real path MTU towards the other server...${C_0}"
+  local m4=0 m6=0 plist p sugg=9999 o
+  m4=$(pmtu 4 "$PEER4"); printf '  IPv4 to %s: %s\n' "$PEER4" "$([ "$m4" = 0 ] && echo 'no ICMP reply (blocked?)' || echo "$m4")"
+  if [ -n "$PEER6" ]; then m6=$(pmtu 6 "$PEER6"); printf '  IPv6 to %s: %s\n' "$PEER6" "$([ "$m6" = 0 ] && echo 'no ICMP reply (blocked?)' || echo "$m6")"; fi
+  plist=$PATHS; [ "$plist" = all ] && plist="v4gre,v4udp,v4tcp,v6gre,v6udp,v6tcp"
+  IFS=, read -ra arr <<<"$plist"
+  for p in "${arr[@]}"; do
+    o=$(path_overhead "$p"); case $p in v4*) [ "$m4" -gt 0 ] && [ $((m4-o)) -lt "$sugg" ] && sugg=$((m4-o));; v6*) [ "$m6" -gt 0 ] && [ $((m6-o)) -lt "$sugg" ] && sugg=$((m6-o));; esac
+  done
+  if [ "$sugg" = 9999 ]; then warn "could not measure (ICMP blocked). Keep the current MTU $MTU."; return; fi
+  sugg=$(( sugg - sugg % 4 )); [ "$sugg" -gt 1500 ] && sugg=1500
+  echo "  Suggested tunnel MTU for your paths: ${C_B}$sugg${C_0}   (current: $MTU)"
+  if [ "$sugg" != "$MTU" ] && confirm "Set MTU to $sugg now? (must be applied on both servers)" n; then set_key MTU "$sugg" && save_conf && write_env && ok "saved" && shared_hint MTU && maybe_restart; fi
+}
+test_ping() { load_conf; have ping || die "ping not found"; ping -c 10 -i 0.2 -I "$TUN_IF" "$PEER_TUN"; }
+test_iperf() {
+  load_conf; have iperf3 || { warn "iperf3 is not installed (apt install iperf3)"; return; }
+  warn "A speed test competes with real users. Prefer quiet hours."
+  if [ "$ROLE" = exit ]; then info "waiting for ONE test from the gateway (Ctrl+C to cancel)..."; iperf3 -s -1; return; fi
+  info "On the other server run first:  sgre test iperf   (role exit waits for one test)"
+  ask "Parallel streams" 8; local P=$REPLY
+  confirm "Start now? (download direction is tested second)" y || return
+  iperf3 -c "$PEER_TUN" -t 10 -P "$P" | tail -4; sleep 2; iperf3 -c "$PEER_TUN" -t 10 -P "$P" -R | tail -4
+}
+test_services() {
+  load_conf; local name proto ext dip dport en pr n=0 bad=0
+  [ "$ROLE" = gateway ] || { info "service checks run from the gateway"; return; }
+  while IFS=$'\t' read -r name proto ext dip dport en; do
+    [ -n "$name" ] || continue; n=$((n+1))
+    for pr in $(proto_list "$proto"); do
+      if [ "$pr" = tcp ]; then
+        if timeout 3 bash -c "echo > /dev/tcp/$dip/$dport" 2>/dev/null; then ok "$name tcp $dip:$dport reachable through the tunnel"; else err "$name tcp $dip:$dport NOT reachable"; bad=$((bad+1)); fi
+      else info "$name udp $dip:$dport: UDP cannot be probed reliably; check on the exit server: ss -lun | grep $dport"; fi
+    done
+  done < <(fw_rows)
+  [ "$n" -gt 0 ] || info "no forwards defined"
+  return 0
+}
+tests_menu() {
+  local c
+  while :; do
+    clear; echo "${C_B}Tests${C_0}"; echo
+    echo "  1) Ping through the tunnel"; echo "  2) Measure path MTU and suggest the tunnel MTU"
+    echo "  3) Speed test (iperf3)"; echo "  4) Check forwarded TCP services"; echo "  b) Back"
+    read -r -p "> " c || return
+    case $c in 1) test_ping; pause;; 2) test_mtu; pause;; 3) test_iperf; pause;; 4) test_services; pause;; b|0|q) return;; esac
+  done
+}
+
+# ------------------------------------------------------------------ traffic statistics
+ratelog() {
+  load_conf; mkdir -p "$VAR"; local f="$VAR/rate.log" prx=0 ptx=0 n=0 rx tx
+  while :; do
+    read -r rx tx _ < <(iface_stats)
+    if [ "${prx:-0}" -gt 0 ] && [ "${rx:-0}" -ge "$prx" ] && [ "${tx:-0}" -ge "$ptx" ]; then
+      echo "$(now) $(( (rx-prx)*8/30/1000 )) $(( (tx-ptx)*8/30/1000 ))" >>"$f"
+    fi
+    prx=${rx:-0}; ptx=${tx:-0}; n=$((n+1))
+    if [ $((n%120)) -eq 0 ] && [ "$(wc -l <"$f" 2>/dev/null || echo 0)" -gt 100000 ]; then tail -n 80000 "$f" >"$f.tmp" && mv -f "$f.tmp" "$f"; fi
+    sleep 30
+  done
+}
+rate_summary() {             # rate_summary seconds label
+  local f="$VAR/rate.log" since col name
+  [ -s "$f" ] || { echo "  $2: no data yet (the rate logger samples every 30 s)"; return; }
+  since=$(( $(now) - $1 ))
+  for col in 2 3; do
+    name=$([ "$col" = 2 ] && echo "download (↓ B→A)" || echo "upload   (↑ A→B)")
+    awk -v s="$since" -v c="$col" '$1>=s {print $c}' "$f" | sort -n | awk -v l="$2" -v n="$name" '
+      {a[NR]=$1; t+=$1} END { if (NR==0) { printf "  %-9s %s: no samples\n", l, n; exit }
+        i=int(NR*0.95); if (i<1) i=1; printf "  %-9s %s: peak %.1f · p95 %.1f · avg %.1f Mbit/s\n", l, n, a[NR]/1000, a[i]/1000, t/NR/1000 }'
+  done
+}
+show_traffic() {
+  load_conf; local rx tx rp tp d1 d2
+  read -r rx tx rp tp d1 d2 < <(iface_stats)
+  echo "${C_B}Traffic through $TUN_IF${C_0}"
+  if [ -n "${rx:-}" ]; then
+    printf '  since the tunnel started:  ↓ %s (%s pkts)   ↑ %s (%s pkts)   drops rx %s tx %s\n' "$(hr_bytes "$rx")" "$rp" "$(hr_bytes "$tx")" "$tp" "$d1" "$d2"
+    local started; started=$(st_get started); [ -n "$started" ] && printf '  tunnel uptime:             %s\n' "$(hr_dur $(( $(now) - started )))"
+  else warn "interface $TUN_IF not found (tunnel stopped?)"; fi
+  echo; rate_summary 3600 "last 1 h"; rate_summary 86400 "last 24 h"; rate_summary 604800 "last 7 d"
+  [ "$ROLE" = gateway ] && { echo; echo "${C_B}Forwards${C_0}"; fw_list; }
+}
+
+# ------------------------------------------------------------------ doctor
+doctor() {
+  load_conf; local bad=0 warns=0
+  chk() { if [ "$1" = ok ]; then ok "$2"; elif [ "$1" = warn ]; then warn "$2"; warns=$((warns+1)); else err "$2"; bad=$((bad+1)); fi; }
+  [ -x "$BIN" ] && chk ok "daemon binary: $("$BIN" --version 2>/dev/null)" || chk bad "daemon binary missing at $BIN"
+  have_conf && chk ok "configuration: $CONF" || chk bad "no configuration: run  sgre setup"
+  check_conf >/dev/null 2>&1 && chk ok "configuration is complete" || chk bad "configuration incomplete"
+  if [ "$NOSD" != 1 ] && have systemctl; then
+    systemctl is-enabled --quiet smartgre 2>/dev/null && chk ok "service enabled at boot" || chk warn "service is not enabled at boot (systemctl enable smartgre)"
+    if [ "$ROLE" = gateway ]; then systemctl is-enabled --quiet smartgre-fw 2>/dev/null && chk ok "forward rules restored at boot (smartgre-fw)" || chk warn "smartgre-fw is not enabled: forwards vanish after a reboot (systemctl enable smartgre-fw)"; fi
+  fi
+  svc_active && chk ok "tunnel service is running" || chk bad "tunnel service is NOT running"
+  ip link show "$TUN_IF" >/dev/null 2>&1 && chk ok "interface $TUN_IF exists ($(ip -o link show "$TUN_IF" | grep -o 'mtu [0-9]*'))" || chk bad "interface $TUN_IF missing"
+  if ip link show "$TUN_IF" >/dev/null 2>&1; then
+    ping -c 2 -W 2 -I "$TUN_IF" "$PEER_TUN" >/dev/null 2>&1 && chk ok "peer $PEER_TUN answers through the tunnel" || chk bad "peer $PEER_TUN does NOT answer (peer down, or no common working path)"
+    local cur; cur=$(ip -o link show "$TUN_IF" | grep -o 'mtu [0-9]*' | cut -d' ' -f2); [ "$cur" = "$MTU" ] || chk warn "interface MTU is $cur but configured $MTU: restart the service"
+  fi
+  if [ -f "$STATUS" ]; then
+    local age=$(( $(now) - $(st_get ts) )); [ "$age" -le 5 ] && chk ok "live status is fresh" || chk warn "live status is stale (${age}s)"
+    local down; down=$(awk '/^path=/ && / up=0/ {sub(/^path=/,"",$1); printf "%s ", $1}' "$STATUS")
+    [ -z "$down" ] && chk ok "all configured paths are up" || chk warn "paths DOWN: $down (blocked protocol/port, wrong MTU, or the peer does not use the same --paths). Try: sgre test mtu"
+  fi
+  [ "$(sysctl -n net.ipv4.ip_forward 2>/dev/null)" = 1 ] && chk ok "ip_forward is on" || { [ "$ROLE" = gateway ] && chk bad "net.ipv4.ip_forward is off: forwarding cannot work" || chk ok "ip_forward not needed on exit role"; }
+  [ "$(sysctl -n net.ipv4.conf.all.rp_filter 2>/dev/null)" = 1 ] && chk warn "rp_filter=1 (strict) can drop tunnel traffic: set net.ipv4.conf.all.rp_filter=2"
+  if [ "$ROLE" = gateway ] && have iptables; then
+    local c; for spec in "nat PREROUTING SGRE_PRE" "nat POSTROUTING SGRE_POST" "mangle FORWARD SGRE_MSS"; do
+      read -r t h ch <<<"$spec"; c=$(iptables -t "$t" -S "$h" 2>/dev/null | grep -c -- "-j $ch")
+      [ "$c" = 1 ] && chk ok "firewall hook $ch ($t/$h)" || { [ "$c" = 0 ] && chk bad "firewall hook $ch missing: run sgre fw apply" || chk warn "firewall hook $ch present $c times"; }
+    done
+    local manual; manual=$(iptables -t nat -S PREROUTING 2>/dev/null | grep -c -- "--to-destination $PEER_TUN:")
+    [ "$manual" = 0 ] && chk ok "no unmanaged manual rules towards the tunnel" || chk warn "$manual manual DNAT rule(s) towards $PEER_TUN outside sgre: run  sgre fw import"
+  fi
+  if have ufw && ufw status 2>/dev/null | grep -q 'Status: active'; then chk warn "ufw is active: allow ${PORT}/udp, ${PORT}/tcp and GRE (protocol 47) from the other server, and 'ufw allow in on $TUN_IF'"; fi
+  echo; if [ "$bad" = 0 ]; then ok "no blocking problems ($warns warning(s))"; else err "$bad problem(s), $warns warning(s)"; fi
+  return 0
+}
+
+# ------------------------------------------------------------------ backup / update / uninstall
+do_backup() {
+  need_root; mkdir -p /var/backups "$VAR"
+  local tmp f; tmp=$(mktemp -d); f="/var/backups/smartgre-$(date +%Y%m%d-%H%M%S).tar.gz"
+  have iptables-save && iptables-save >"$tmp/iptables.rules" 2>/dev/null
+  cp -a "$ETC" "$tmp/etc-smartgre" 2>/dev/null; cp -a "$UNIT_DIR"/smartgre*.service "$tmp/" 2>/dev/null
+  tar czf "$f" -C "$tmp" . && ok "backup: $f"; rm -rf "$tmp"
+}
+do_restore() {
+  need_root; local f=${1:-}; [ -f "$f" ] || die "usage: sgre restore /var/backups/smartgre-XXXX.tar.gz"
+  local tmp; tmp=$(mktemp -d); tar xzf "$f" -C "$tmp" || die "cannot read backup"
+  confirm "Restore configuration and forwards from this backup?" y || return
+  mkdir -p "$ETC"; cp -a "$tmp"/etc-smartgre/. "$ETC"/; load_conf; write_env; ok "configuration restored"
+  [ "$ROLE" = gateway ] && fw_apply; rm -rf "$tmp"; maybe_restart
+}
+do_update() {
+  need_root; local src=""; [ -f "$ETC/install.info" ] && src=$(sed -n 's/^SRC=//p' "$ETC/install.info")
+  [ -n "$src" ] && [ -d "$src" ] || die "source directory unknown. Get the repository, then run its install.sh --upgrade"
+  if [ -d "$src/.git" ] && have git; then info "pulling the latest version in $src"; git -C "$src" pull --ff-only || die "git pull failed"; fi
+  bash "$src/install.sh" --upgrade --yes
+}
+do_uninstall() {
+  need_root; local purge=0; [ "${1:-}" = "--purge" ] && purge=1
+  confirm "Remove the tunnel service and the firewall rules? (forwarded ports will stop working)" n || return 0
+  if [ "$NOSD" != 1 ] && have systemctl; then
+    for s in smartgre-fw smartgre-rate smartgre; do systemctl disable --now "$s" 2>/dev/null; done
+  else svc_stop; fi
+  fw_clear
+  rm -f "$UNIT_DIR"/smartgre.service "$UNIT_DIR"/smartgre-fw.service "$UNIT_DIR"/smartgre-rate.service "$BIN" /etc/sysctl.d/99-smartgre.conf
+  [ "$NOSD" = 1 ] || { have systemctl && systemctl daemon-reload; }
+  if [ "$purge" = 1 ]; then rm -rf "$ETC" "$VAR"; ok "removed including configuration"; else ok "removed (configuration kept in $ETC; add --purge to delete it)"; fi
+  rm -f /usr/local/bin/sgre 2>/dev/null
+}
+
+# ------------------------------------------------------------------ menus
+service_menu() {
+  local c
+  while :; do
+    clear; show_status; echo
+    echo "  1) Start    2) Stop    3) Restart    4) Logs (last 60)    5) Follow logs    6) Enable at boot    7) Disable at boot    b) Back"
+    read -r -p "> " c || return
+    case $c in
+      1) svc_start; ok "started"; pause;;
+      2) confirm "Stop the tunnel? Forwarded traffic to the exit server stops" n && { svc_stop; ok "stopped"; }; pause;;
+      3) confirm "Restart? Active connections drop for a few seconds" n && { svc_restart; ok "restarted"; }; pause;;
+      4) journalctl -u smartgre -n 60 --no-pager | less -R;;
+      5) journalctl -u smartgre -f;;
+      6) run systemctl enable smartgre smartgre-rate; [ "$ROLE" = gateway ] && run systemctl enable smartgre-fw; pause;;
+      7) run systemctl disable smartgre; pause;;
+      b|0|q) return;;
+    esac
+  done
+}
+tools_menu() {
+  local c
+  while :; do
+    clear; echo "${C_B}Peer token · backup · update${C_0}"; echo
+    echo "  1) Show the peer token (configure the other server with it)"; echo "  2) Backup configuration and rules"; echo "  3) Update from the repository"
+    echo "  4) Uninstall"; echo "  b) Back"
+    read -r -p "> " c || return
+    case $c in
+      1) echo; echo "On the other server run:"; echo; echo "  sgre import $(make_token)"; echo; warn "the tunnel has no authentication yet: anyone who can reach the ports and spoof the peer address could inject packets"; pause;;
+      2) do_backup; pause;;
+      3) do_update; pause;;
+      4) do_uninstall; pause;;
+      b|0|q) return;;
+    esac
+  done
+}
+main_menu() {
+  have_conf || { warn "smartgre is not configured yet"; confirm "Run the setup wizard now?" y && do_setup; }
+  local c
+  while :; do
+    clear; show_status; echo
+    echo "  1) Live dashboard"
+    echo "  2) Port forwards"
+    echo "  3) Tunnel settings"
+    echo "  4) Service control & logs"
+    echo "  5) Tests (ping · MTU · speed · services)"
+    echo "  6) Traffic statistics"
+    echo "  7) Diagnostics (doctor)"
+    echo "  8) Peer token · backup · update · uninstall"
+    echo "  0) Exit"
+    read -r -p "> " c || exit 0
+    case $c in
+      1) watch_status;;
+      2) fw_menu;;
+      3) settings_menu;;
+      4) service_menu;;
+      5) tests_menu;;
+      6) clear; show_traffic; pause;;
+      7) clear; doctor; pause;;
+      8) tools_menu;;
+      0|q) exit 0;;
+    esac
+  done
+}
+
+usage() {
+  cat <<EOF
+sgre $SGRE_VERSION - manage the smartgre tunnel
+
+  sgre                         interactive menu
+  sgre status | watch          one-shot / live dashboard
+  sgre start|stop|restart      control the daemon
+  sgre logs [-f]               daemon log
+  sgre fw list                 show port forwards         (gateway)
+  sgre fw add NAME tcp|udp|both PUBLIC_PORT DEST_IP DEST_PORT
+  sgre fw del NAME|NUMBER      remove a forward
+  sgre fw toggle NAME|NUMBER   enable/disable a forward
+  sgre fw apply | clear | show | import
+  sgre get [KEY]               show settings
+  sgre set KEY VALUE [--restart]   change a setting (ROLE TUN_ADDR PEER_TUN LOCAL4 LOCAL6 PEER4 PEER6
+                               PORT PATHS SPLIT MODE MTU EXTRA_ARGS PUBLIC_IP FW_ACCEPT)
+  sgre setup [--yes] [--key value ...]   guided setup (non-interactive with --yes)
+  sgre token                   print the token that configures the other server
+  sgre import TOKEN            configure this server from the other server's token
+  sgre migrate                 take over settings from an old hand-made smartgre.service
+  sgre test ping|mtu|iperf|services
+  sgre traffic                 totals, peak and p95 rates
+  sgre doctor                  health checks
+  sgre backup | restore FILE | update | uninstall [--purge]
+  sgre version
+
+Global flags: -y/--yes (assume yes)   -q/--quiet   --dry-run (print iptables commands only)
+EOF
+}
+
+# ------------------------------------------------------------------ dispatch
+while [ $# -gt 0 ]; do
+  case $1 in -y|--yes) YES=1; shift;; -q|--quiet) QUIET=1; shift;; --dry-run) DRY=1; shift;; *) break;; esac
+done
+cmd=${1:-menu}; [ $# -gt 0 ] && shift
+case $cmd in
+  menu)      main_menu;;
+  status)    show_status;;
+  watch)     watch_status;;
+  start)     need_root; svc_start; ok started;;
+  stop)      need_root; svc_stop; ok stopped;;
+  restart)   need_root; svc_restart; ok restarted;;
+  logs)      if [ "${1:-}" = "-f" ]; then journalctl -u smartgre -f; else journalctl -u smartgre -n 100 --no-pager; fi;;
+  fw)        sub=${1:-list}; [ $# -gt 0 ] && shift
+             case $sub in
+               list)   fw_list;; add) fw_add "$@";; del|rm) fw_del "$@";; toggle) fw_toggle "$@";;
+               apply)  fw_apply;; clear) fw_clear;; import) fw_import;;
+               show)   DRY=1 fw_apply;;
+               *) usage; exit 1;;
+             esac;;
+  get)       load_conf; if [ -n "${1:-}" ]; then printf '%s\n' "${!1:-}"; else for k in $CONF_KEYS; do printf '%-10s %s\n' "$k" "${!k}"; done; fi;;
+  set)       need_root; load_conf; [ $# -ge 2 ] || die "usage: sgre set KEY VALUE"
+             set_key "$1" "$2" || exit 1; check_conf || exit 1; save_conf; write_env; ok "saved $1"; shared_hint "$1"
+             if [ "${3:-}" = "--restart" ]; then svc_restart; ok restarted; else info "restart to apply: sgre restart"; fi;;
+  setup)     do_setup "$@";;
+  token)     make_token; echo;;
+  import)    do_import "$@";;
+  migrate)   migrate_old;;
+  test)      case ${1:-} in ping) test_ping;; mtu) test_mtu;; iperf) test_iperf;; services) test_services;; *) tests_menu;; esac;;
+  traffic)   show_traffic;;
+  doctor)    doctor;;
+  backup)    do_backup;;
+  restore)   do_restore "$@";;
+  update)    do_update;;
+  uninstall) do_uninstall "$@";;
+  ratelog)   ratelog;;
+  version|-v|--version) echo "sgre $SGRE_VERSION"; [ -x "$BIN" ] && "$BIN" --version;;
+  help|-h|--help) usage;;
+  *) usage; exit 1;;
+esac
