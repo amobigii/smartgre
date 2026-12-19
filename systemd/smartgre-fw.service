@@ -1,0 +1,14 @@
+[Unit]
+Description=smartgre port forwarding rules (iptables)
+After=network-online.target smartgre.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/bin/sgre --quiet fw apply
+ExecReload=/usr/local/bin/sgre --quiet fw apply
+ExecStop=/usr/local/bin/sgre --quiet fw clear
+
+[Install]
+WantedBy=multi-user.target
