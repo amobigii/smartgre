@@ -1,74 +1,79 @@
 # smartgre
 
-A smart multi-path tunnel between two Linux servers. One TUN device (`sgre0`) carries any IP traffic
-(TCP, UDP, ICMP) over up to six paths at the same time: IPv4/IPv6 × GRE (protocol 47) / UDP / TCP.
-
-* **flow split** (default): every connection stays on one path (like ECMP) - no reordering, best for TCP.
-  **packet split**: packets alternate between paths (single UDP flows).
-* **duplicate mode**: when probe loss is high (or forced) each packet is sent on two paths and the receiver
-  de-duplicates - random loss disappears.
-* paths that stop answering (blocked protocol, wrong MTU, dead route) are taken out automatically and come back by themselves.
-* `sgre` is the manager: menu, port-forward table (iptables is generated for you), tests, statistics, doctor.
+A smart multi-path tunnel between two Linux servers (typically an **Iran gateway** and a **foreign exit** server).
+One TUN device carries any IP traffic (TCP, UDP, ICMP) over several paths at the same time:
+IPv4/IPv6 × GRE (protocol 47) / UDP / TCP. Paths that stop working (blocked protocol, wrong MTU, dead route) are
+dropped automatically and come back by themselves.
 
 ```
- clients ──▶ gateway (public ports, iptables DNAT) ══ smartgre tunnel ══▶ exit server (services)
+ users ──▶ Iran gateway (public ports) ══ smartgre tunnel ══▶ foreign server (your services)
 ```
 
-## Install (both servers)
+## Install (as root, on both servers)
 
 ```bash
-git clone <your private repo> smartgre && cd smartgre
-sudo bash install.sh          # installs build deps (cargo), builds, installs sgre + systemd units, runs the wizard
+bash <(curl -fsSL https://raw.githubusercontent.com/amobigii/smartgre/main/install.sh)
 ```
 
-On the first server the wizard prints a token. On the second server:
+It prints a few `[*]` lines, installs the static daemon and the `sgre` manager, and opens the menu.
+(No compiler, no package noise: anything noisy goes to `/var/log/smartgre-install.log`.)
+
+## Connect the two servers
+
+```
+ sgre
+  1) Setup Iran (gateway)    ← on the Iran server
+  2) Setup Kharej (exit)     ← on the foreign server
+```
+
+**Iran server – option 1** asks only:
+1. this server's IP (detected, press Enter),
+2. the foreign server's IP,
+3. the **incoming** port(s) users connect to, and the **outgoing** port(s) of the service on the foreign server
+   (`443` → `37806`, or lists like `443,8443` → `37806,37807`),
+4. whether UDP is carried too.
+
+**Foreign server – option 2** asks: this server's IP, the Iran server's IP, and the port(s) of your service.
+Both sides connect by themselves; the tunnel network (`10.99.N.0/30`) is chosen automatically.
+
+Prefer not to type the second side? Iran prints a **setup link**; on the foreign server run
 
 ```bash
-sudo bash install.sh --yes    # install only
-sudo sgre import sgre1:...    # takes the peer addresses/paths/MTU from the token, asks for this server's own IPs
+bash <(curl -fsSL https://raw.githubusercontent.com/amobigii/smartgre/main/install.sh) link 'sgre1:...'
 ```
 
-Upgrade later with `sgre update` (or `git pull && sudo bash install.sh --upgrade`). Upgrades **never restart** the
-running tunnel; restart at a quiet moment with `sgre restart`.
+(or paste it in `sgre` → *Setup Kharej* → *2*). The link carries every setting.
 
-## Daily use
+## Manage
+
+`sgre` → **3) Manage**: live status, port forwards (iptables is generated for you), tunnel settings, service control,
+tests (ping, path-MTU, iperf, services), traffic statistics, doctor. Everything is also a command:
 
 ```
-sgre                       menu (dashboard, forwards, settings, service, tests, traffic, doctor)
-sgre status | watch        health of every path, rate, totals
-sgre fw add NAME tcp|udp|both PUBLIC_PORT DEST_IP DEST_PORT     # e.g. sgre fw add france both 15443 10.99.0.2 37806
-sgre fw list | del NAME | toggle NAME | apply | import
-sgre set MTU 1320          # SETTINGS: ROLE TUN_ADDR PEER_TUN LOCAL4 LOCAL6 PEER4 PEER6 PORT PATHS SPLIT MODE MTU EXTRA_ARGS PUBLIC_IP
-sgre test mtu              # measures the real path MTU and suggests the tunnel MTU
-sgre test iperf | ping | services
-sgre traffic               # totals, peak, p95 for 1 h / 24 h / 7 d
-sgre doctor                # checks everything
-sgre backup | restore FILE | uninstall [--purge]
+sgre status | watch            sgre fw add NAME tcp|udp|both PORT DEST_IP DEST_PORT
+sgre fw list|del|toggle|import sgre test mtu|iperf|ping|services
+sgre traffic                   sgre doctor
+sgre set KEY VALUE             sgre backup | restore FILE | update | uninstall [--purge]
 ```
 
-### Port forwards without touching iptables
-
-`sgre` owns three iptables chains (`SGRE_PRE`, `SGRE_POST`, `SGRE_MSS`, plus `SGRE_FWD` if your FORWARD policy is DROP).
-Everything else in your firewall is left alone. Rules are re-applied at boot by `smartgre-fw.service`.
-Existing hand-written DNAT rules towards the tunnel are adopted with `sgre fw import` (it backs up the old rules first).
+Upgrading never restarts the running tunnel; restart at a quiet moment with `sgre restart`.
+An old hand-made `smartgre.service` is imported automatically; hand-written DNAT rules towards the tunnel are adopted
+with `sgre fw import` (old rules are backed up first).
 
 ## Notes
 
-* Two things must match on both servers: `PATHS`, `PORT`, `MTU` (`sgre token` / `sgre import` keeps them in sync).
-* Open the tunnel port (UDP+TCP) and allow GRE (IP protocol 47) from the other server in any firewall.
-* The real path MTU matters: packets larger than the path MTU can disappear silently. Probes are padded to full
-  size so a path that cannot carry full packets is marked DOWN instead of black-holing traffic.
-* **There is no authentication or encryption yet.** Anyone able to spoof the peer address can inject packets.
-  Do not carry sensitive plaintext; add IPsec/WireGuard/TLS inside or restrict the ports by source address.
-* Only `/proc/net/dev` counters of the tunnel interface are used for statistics (a 30 s logger writes `/var/lib/smartgre/rate.log`).
+* Open the tunnel port (UDP+TCP, default 33675) and allow GRE (IP protocol 47) between the two servers.
+* The path MTU matters: probes are padded to full size, so a path that cannot carry full packets is marked DOWN
+  instead of silently black-holing traffic. `sgre test mtu` measures it and suggests the tunnel MTU.
+* **No authentication or encryption yet.** Anyone able to spoof the peer address can inject packets.
+  Do not carry sensitive plaintext; restrict the ports by source address.
 
-## Layout
+## For maintainers
 
 ```
-src/main.rs            the daemon (Rust, no external crates)
-sgre                   management CLI (bash)
-install.sh             installer / upgrader
-systemd/               smartgre.service, smartgre-fw.service, smartgre-rate.service
-publish-github.sh      create a private GitHub repo from this directory
+src/main.rs           the daemon (Rust, no crates)        dist/        prebuilt static daemon + SHA256SUMS
+sgre                  management CLI (bash)                tools/release.sh   rebuild dist/ (run before every commit)
+install.sh            installer / upgrader                 systemd/     service units
 ```
-Config: `/etc/smartgre/smartgre.conf` · forwards: `/etc/smartgre/forwards.tsv` · live status: `/run/smartgre/status`.
+Config `/etc/smartgre/smartgre.conf` · forwards `/etc/smartgre/forwards.tsv` · live status `/run/smartgre/status`.
+Developing from a clone: `sudo bash install.sh --build` builds from source instead of using `dist/`.
