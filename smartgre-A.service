@@ -1,0 +1,17 @@
+[Unit]
+Description=smartgre multi-path smart tunnel (server A)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/local/bin/smartgre --addr 10.99.0.1/30 \
+  --local4 185.227.78.58 --local6 2a13:5ac0:41d::7b00 \
+  --peer4 172.239.15.168 --peer6 2600:3c1a::2000:82ff:fe60:868f \
+  --paths all --port 33675
+Restart=always
+RestartSec=2
+AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW
+
+[Install]
+WantedBy=multi-user.target
