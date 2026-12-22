@@ -1,6 +1,6 @@
 [Unit]
 Description=smartgre port forwarding rules (iptables)
-After=network-online.target smartgre.service
+After=network-online.target
 Wants=network-online.target
 
 [Service]

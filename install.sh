@@ -71,7 +71,7 @@ fetch() {                    # fetch <path-in-repo> <destination>
 BIN=""
 if [ "$MODE" = remote ]; then
   step "Downloading smartgre from $REPO"
-  for f in dist/SHA256SUMS dist/smartgre-linux-amd64 sgre systemd/smartgre.service systemd/smartgre-fw.service systemd/smartgre-rate.service; do
+  for f in dist/SHA256SUMS dist/smartgre-linux-amd64 sgre systemd/smartgre@.service systemd/smartgre-fw.service systemd/smartgre-rate.service; do
     fetch "$f" "$SRCDL/$f" || fail "download failed: $f (is the repository public and reachable from this server?)"
   done
   (cd "$SRCDL" && sha256sum --quiet -c dist/SHA256SUMS >>"$LOG" 2>&1) || fail "checksum mismatch: the download is damaged or the repository was updated half-way; try again"
@@ -95,7 +95,8 @@ fi
 [ -x "$BIN" ] || chmod +x "$BIN"
 
 # ---- take over an old hand-made installation before the unit file is replaced ---------------------------
-if [ ! -f /etc/smartgre/smartgre.conf ] && [ -f /etc/systemd/system/smartgre.service ] \
+has_config() { [ -f /etc/smartgre/smartgre.conf ] || ls /etc/smartgre/tunnels/*.conf >/dev/null 2>&1; }
+if ! has_config && [ -f /etc/systemd/system/smartgre.service ] \
    && grep -q -- '--local4' /etc/systemd/system/smartgre.service; then
   step "Found an old smartgre.service: importing its settings"
   SGRE_QUIET_MIGRATE=1 bash "$SRC/sgre" migrate >>"$LOG" 2>&1 || true
@@ -113,24 +114,32 @@ q systemctl daemon-reload || true
 good "smartgre $VER installed"
 
 # ---- what next ------------------------------------------------------------------------------------------
-if [ -f /etc/smartgre/smartgre.conf ]; then
+if has_config; then
+  # existing tunnels: refresh their settings files (and move the pre-1.2 single-tunnel layout), restart nothing
   /usr/local/bin/sgre --quiet regen >>"$LOG" 2>&1 || true
-  q systemctl enable smartgre smartgre-rate || true
-  [ "$(/usr/local/bin/sgre get ROLE)" = gateway ] && q systemctl enable smartgre-fw || true
-  q systemctl start smartgre-rate || true
-  echo
-  step "Upgrade finished. The running tunnel was NOT restarted (that would drop connections)."
-  step "Restart it at a quiet moment with:  sgre restart"
-  if [ "$(/usr/local/bin/sgre get ROLE)" = gateway ] && /usr/local/bin/sgre doctor 2>/dev/null | grep -q 'sgre fw import'; then
-    step "Manual iptables rules towards the tunnel were found: adopt them with  sgre fw import"
+  q /usr/local/bin/sgre --quiet enable-units || true
+  grep -qs 'ROLE="gateway"' /etc/smartgre/tunnels/*.conf && q systemctl enable smartgre-fw || true
+  q systemctl enable smartgre-rate || true
+  q systemctl restart smartgre-rate || true
+  if [ -z "$LINK" ]; then
+    echo
+    step "Upgrade finished. Running tunnels were NOT restarted (that would drop connections)."
+    step "Restart them at a quiet moment with:  sgre restart all"
+    if grep -qs 'ROLE="gateway"' /etc/smartgre/tunnels/*.conf && /usr/local/bin/sgre doctor 2>/dev/null | grep -q 'sgre fw import'; then
+      step "Manual iptables rules towards a tunnel were found: adopt them with  sgre fw import"
+    fi
   fi
-elif [ -n "$LINK" ]; then
+fi
+if [ -n "$LINK" ]; then
   echo
   /usr/local/bin/sgre import --auto "$LINK"
+elif ! has_config && [ "$NOMENU" = 0 ] && [ -t 0 ] && [ -t 1 ]; then
+  echo
+  exec /usr/local/bin/sgre
+elif ! has_config; then
+  echo
+  step "Open the manager with:  sudo sgre"
 elif [ "$NOMENU" = 0 ] && [ -t 0 ] && [ -t 1 ]; then
   echo
   exec /usr/local/bin/sgre
-else
-  echo
-  step "Open the manager with:  sudo sgre"
 fi

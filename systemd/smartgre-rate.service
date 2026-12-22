@@ -1,6 +1,6 @@
 [Unit]
 Description=smartgre traffic rate logger
-After=smartgre.service
+After=network-online.target
 
 [Service]
 ExecStart=/usr/local/bin/sgre ratelog

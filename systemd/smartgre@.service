@@ -1,14 +1,16 @@
 [Unit]
-Description=smartgre multi-path smart tunnel
+Description=smartgre tunnel %i
 After=network-online.target
 Wants=network-online.target
 
 [Service]
-EnvironmentFile=/etc/smartgre/smartgre.env
+EnvironmentFile=/etc/smartgre/tunnels/%i.env
 ExecStart=/usr/local/bin/smartgre $ARGS
 Restart=always
 RestartSec=2
+# shared by all tunnel instances: must survive when one of them stops
 RuntimeDirectory=smartgre
+RuntimeDirectoryPreserve=yes
 AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW
 CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW
 
